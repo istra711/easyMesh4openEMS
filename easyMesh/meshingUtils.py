@@ -683,6 +683,37 @@ def _endpoint_is_metal(unique_edges, edge, group_by_coordinate: bool) -> bool:
     return False
 
 
+def _is_waveguide_port(prim) -> bool:
+    """True for a rectangular/circular waveguide port (not lumped/MSL)."""
+    try:
+        return isinstance(prim, openEMS.ports.WaveguidePort)
+    except Exception:
+        return type(prim).__name__ in ("RectWGPort", "CircWGPort")
+
+
+def _is_waveguide_port_pair(unique_edges, a, b, tol=1e-9) -> bool:
+    """True when both gap faces are made of waveguide-port edges only.
+
+    A waveguide-port box (e.g. a 2 mm thick RectWGPort) is not a slot between
+    two metals.  Its thickness is a port-definition detail; only the port
+    planes need grid lines.  Requiring *all* edges at both coordinates to be
+    waveguide ports keeps the rule conservative: a coincident metal face
+    disables it.
+    """
+    def _at(coord):
+        return [
+            e for e in unique_edges
+            if abs(float(e[0]) - float(coord))
+            <= tol * max(1.0, abs(float(e[0])), abs(float(coord)))
+        ]
+
+    left = _at(a)
+    right = _at(b)
+    if not left or not right:
+        return False
+    return all(_is_waveguide_port(e[3]) for e in left + right)
+
+
 def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
     unique_edges.sort(key = lambda x: x[0])
     min_cellsize = automesher.global_mesh_setup.get('min_cellsize', None)
@@ -693,11 +724,21 @@ def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
     skip_solid_walls = bool(
         automesher.global_mesh_setup.get('skip_solid_metal_wall_gaps', False)
     )
+    # Opt-in: do not fill the thickness of a waveguide-port box.  A 2 mm
+    # RectWGPort is not a metal slot; refining it to min_cellsize adds a dense
+    # feed band and a long grading transition in front of the port.
+    skip_port_gaps = bool(
+        automesher.global_mesh_setup.get('skip_waveguide_port_gaps', False)
+    )
     max_res_list= []
     max_res_list_z = [] 
     if direction == 'z':
         for i in range(len(unique_edges) - 1):
             if abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) <= automesher.mesh_res_z and abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) >= automesher.max_res_z:
+                if skip_port_gaps and _is_waveguide_port_pair(
+                    unique_edges, unique_edges[i][0], unique_edges[i + 1][0]
+                ):
+                    continue
                 z_in_range = [z for z in mesh_data[2] if unique_edges[i][0] <= z <= unique_edges[i + 1][0]]
                 for z in z_in_range:
                     mesh_data[2] = list(mesh_data[2])  
@@ -725,6 +766,11 @@ def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
                 # print('Checking edges:', unique_edges[i], unique_edges[i + 1])
             # if not unique_edges[i + 1][4] and not unique_edges[i][4]:
                 if abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) <= automesher.mesh_res_compare and abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) >= automesher.max_res_compare and abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) >= 1.5:
+                    if skip_port_gaps and _is_waveguide_port_pair(
+                        unique_edges, unique_edges[i][0], unique_edges[i + 1][0]
+                    ):
+                        # Waveguide-port box thickness: not a metal slot.
+                        continue
                     if skip_solid_walls and _same_metal_solid_gap(
                         unique_edges, unique_edges[i][0], unique_edges[i + 1][0]
                     ):
