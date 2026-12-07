@@ -619,10 +619,80 @@ def remove_close_edges(automesher, edges, direction,mesh_data, return_edges=Fals
     if return_edges:
         return edges
 
+def _metal_primitive(prim) -> bool:
+    """True for a PEC/metal primitive (CSPropMetal)."""
+    try:
+        return bool(
+            hasattr(prim, 'GetProperty')
+            and isinstance(prim.GetProperty(), CSProperties.CSPropMetal)
+        )
+    except Exception:
+        return False
+
+
+def _metal_primitive_ids_at(unique_edges, coordinate, tol=1e-9):
+    """Ids of all metal primitives that own an edge at *coordinate*."""
+    ids = set()
+    for edge in unique_edges:
+        try:
+            if abs(float(edge[0]) - float(coordinate)) > tol:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if _metal_primitive(edge[3]):
+            ids.add(id(edge[3]))
+    return ids
+
+
+def _same_metal_solid_gap(unique_edges, a, b, tol=1e-9) -> bool:
+    """True when both gap faces belong to the same metal primitive.
+
+    Such a gap is the thickness of one solid conductor (a box wall, a cylinder
+    wall, ...), not a slot between two metals.  Refining it only adds cells;
+    the FDTD does not resolve the interior of a PEC.
+    """
+    ids_a = _metal_primitive_ids_at(unique_edges, a, tol)
+    if not ids_a:
+        return False
+    return bool(ids_a & _metal_primitive_ids_at(unique_edges, b, tol))
+
+
+def _edge_is_metal_like(edge) -> bool:
+    """The existing metal test used by mesh_small_gaps (PEC or MSL port)."""
+    prim = edge[3]
+    if _metal_primitive(prim):
+        return True
+    return bool(
+        hasattr(prim, 'priority')
+        and isinstance(prim, openEMS.ports.MSLPort)
+    )
+
+
+def _endpoint_is_metal(unique_edges, edge, group_by_coordinate: bool) -> bool:
+    """Metal endpoint test, optionally using all edges at that coordinate.
+
+    A rectangular waveguide port is not an MSLPort and has no CSPropMetal
+    property.  Its outline can therefore sit at the same coordinate as the
+    metal box face it belongs to.  When the option is on, the box edge wins:
+    the port outline no longer hides the metal wall from the gap handling.
+    """
+    if _edge_is_metal_like(edge):
+        return True
+    if group_by_coordinate:
+        return bool(_metal_primitive_ids_at(unique_edges, edge[0]))
+    return False
+
+
 def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
     unique_edges.sort(key = lambda x: x[0])
     min_cellsize = automesher.global_mesh_setup.get('min_cellsize', None)
     use_num_lines = True if min_cellsize is None else False
+    # Opt-in: treat the two faces of one solid metal primitive as a wall
+    # thickness, not as a small gap between two separate metals.  Off by
+    # default so existing projects keep their historical mesh.
+    skip_solid_walls = bool(
+        automesher.global_mesh_setup.get('skip_solid_metal_wall_gaps', False)
+    )
     max_res_list= []
     max_res_list_z = [] 
     if direction == 'z':
@@ -655,6 +725,11 @@ def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
                 # print('Checking edges:', unique_edges[i], unique_edges[i + 1])
             # if not unique_edges[i + 1][4] and not unique_edges[i][4]:
                 if abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) <= automesher.mesh_res_compare and abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) >= automesher.max_res_compare and abs(np.diff([unique_edges[i][0], unique_edges[i + 1][0]])) >= 1.5:
+                    if skip_solid_walls and _same_metal_solid_gap(
+                        unique_edges, unique_edges[i][0], unique_edges[i + 1][0]
+                    ):
+                        # Wall thickness of one metal solid: no slot to resolve.
+                        continue
                     other_edgs_with_same_coordinate = []
                     other_edgs_with_same_coordinate.append(unique_edges[i+1])
                     
@@ -687,11 +762,13 @@ def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
                                         x_in_range.append(unique_edges[i + 1][0])
                                     if automesher.global_mesh_setup.get('smooth_metal_edge'):
                                         x_in_range = []
-                                        if not (hasattr(unique_edges[i][3], 'GetProperty') and isinstance(unique_edges[i][3].GetProperty(), CSProperties.CSPropMetal) or \
-                                            (hasattr(unique_edges[i][3],'priority') and isinstance(unique_edges[i][3],openEMS.ports.MSLPort))):
+                                        if not _endpoint_is_metal(
+                                            unique_edges, unique_edges[i], skip_solid_walls
+                                        ):
                                             x_in_range.append(unique_edges[i][0])
-                                        if not (hasattr(unique_edges[i + 1][3], 'GetProperty') and isinstance(unique_edges[i + 1][3].GetProperty(), CSProperties.CSPropMetal) or \
-                                            (hasattr(unique_edges[i + 1][3],'priority') and isinstance(unique_edges[i + 1][3],openEMS.ports.MSLPort))):
+                                        if not _endpoint_is_metal(
+                                            unique_edges, unique_edges[i + 1], skip_solid_walls
+                                        ):
                                             x_in_range.append(unique_edges[i + 1][0])
                                     if not x_in_range:
                                         x_in_range = np.linspace(unique_edges[i][0], unique_edges[i + 1][0], automesher.num_lines)[1:-1]
@@ -716,11 +793,13 @@ def mesh_small_gaps(automesher, unique_edges, mesh_data, direction):
                                         y_in_range.append(unique_edges[i + 1][0])
                                     if automesher.global_mesh_setup.get('smooth_metal_edge'):
                                         y_in_range = []
-                                        if not (hasattr(unique_edges[i][3], 'GetProperty') and isinstance(unique_edges[i][3].GetProperty(), CSProperties.CSPropMetal) or \
-                                            (hasattr(unique_edges[i][3],'priority') and isinstance(unique_edges[i][3],openEMS.ports.MSLPort))):
+                                        if not _endpoint_is_metal(
+                                            unique_edges, unique_edges[i], skip_solid_walls
+                                        ):
                                             y_in_range.append(unique_edges[i][0])
-                                        if not (hasattr(unique_edges[i + 1][3], 'GetProperty') and isinstance(unique_edges[i + 1][3].GetProperty(), CSProperties.CSPropMetal) or \
-                                            (hasattr(unique_edges[i + 1][3],'priority') and isinstance(unique_edges[i + 1][3],openEMS.ports.MSLPort))):
+                                        if not _endpoint_is_metal(
+                                            unique_edges, unique_edges[i + 1], skip_solid_walls
+                                        ):
                                             y_in_range.append(unique_edges[i + 1][0])
                                     if not y_in_range:
                                         y_in_range = np.linspace(unique_edges[i][0], unique_edges[i + 1][0], automesher.num_lines)[1:-1]
